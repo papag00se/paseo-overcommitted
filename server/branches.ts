@@ -7,49 +7,40 @@ export function interimName(template: string, branch: string): string {
     ? template.replaceAll("<current branch name>", branch)
     : `${template.replace(/\/+$/, "")}/${branch}`;
 }
-export async function selectInterim(root: string, source: string, remote: string, settings: Preferences, guard: () => Promise<void>, preview: boolean): Promise<string> {
+export const occupiedBranches = async (root: string) => new Set((await git(root, ["worktree", "list", "--porcelain", "-z"])).split("\0").filter(s => s.startsWith("branch refs/heads/")).map(s => s.slice(18)));
+
+// Plan only. Publishing the local ref later requires its observed old value.
+export async function selectInterim(root: string, source: string, head: string, remote: string, settings: Preferences, preview: boolean, snapshot?: () => Promise<string>) {
   const base = interimName(settings.interimPrefix, source);
   await git(root, ["check-ref-format", "--branch", base]);
-  const head = (await git(root, ["rev-parse", "--verify", "HEAD"])).trim();
-  // `source` names the work (a branch, or a label for a detached HEAD).
-  const current = () => git(root, ["symbolic-ref", "--quiet", "--short", "HEAD"]).then(s => s.trim(), () => "");
-  const checkedOut = await current();
-  const local = new Map((await git(root, ["for-each-ref", "--format=%(refname:short) %(objectname)", "refs/heads/"]))
-    .trim().split("\n").filter(Boolean).map(line => line.split(" ") as [string, string]));
+  const local = new Map<string, string>(), symbolic = new Set<string>();
+  for (const row of (await git(root, ["for-each-ref", "--format=%(refname:lstrip=2) %(objectname) %(symref)", "refs/heads/"])).trim().split("\n").filter(Boolean)) {
+    const [name, oid, symref] = row.split(" ");
+    local.set(name, oid);
+    if (symref) symbolic.add(name);
+  }
   const remoteRefs = new Map((await git(root, ["ls-remote", "--heads", "--", remote])).trim().split("\n").filter(Boolean)
     .map(line => { const [oid, ref] = line.split("\t"); return [ref.replace(/^refs\/heads\//, ""), oid]; }));
-  const occupied = new Set((await git(root, ["worktree", "list", "--porcelain"])).split("\n").filter(s => s.startsWith("branch refs/heads/")).map(s => s.slice(18)));
+  const occupied = await occupiedBranches(root);
   const protect = await protectedChecker(settings, root), exclude = await excludedChecker(settings, root);
   for (let ordinal = 1; ordinal <= 1000; ordinal++) {
     const name = ordinal === 1 ? base : `${base}-${ordinal}`;
     const refused = exclude.hits(name);
     if (refused) throw new Excluded(`skipped: interim branch ${name} excluded by rule ${refused.line}`);
-    if (protect.hits(name) || occupied.has(name)) continue;
-    // Git cannot have both refs/heads/foo and refs/heads/foo/bar.
+    if (protect.hits(name) || occupied.has(name) || symbolic.has(name)) continue;
     if ([...local.keys(), ...remoteRefs.keys()].some(n => n !== name && (n.startsWith(`${name}/`) || name.startsWith(`${n}/`)))) continue;
-    let compatible = true;
-    const remoteOid = remoteRefs.get(name);
-    if (remoteOid && !preview) {
-      // Fetch only the candidate, never merge/pull or rewrite a remote-tracking branch.
-      await git(root, ["fetch", "--no-tags", "--no-write-fetch-head", "--", remote, `refs/heads/${name}`]);
+    const old = local.get(name), remoteOid = remoteRefs.get(name);
+    if (remoteOid && !preview) await git(root, ["fetch", "--no-tags", "--no-write-fetch-head", "--", remote, `refs/heads/${name}`]);
+    let saved: string | undefined, compatible = true;
+    for (const oid of new Set([old, remoteOid].filter((v): v is string => !!v))) {
+      if (await git(root, ["merge-base", "--is-ancestor", oid, head]).then(() => true, () => false)) continue;
+      // The source stays dirty after a backup. Reuse an exact snapshot of this
+      // parent and tree instead of making the same commit on a new ordinal.
+      const [parents, tree] = (await git(root, ["show", "-s", "--format=%P %T", oid]).catch(() => "")).trim().split(" ");
+      if (!snapshot || parents !== head || (saved && saved !== oid) || tree !== await snapshot()) { compatible = false; break; }
+      saved = oid;
     }
-    for (const oid of [local.get(name), remoteOid].filter((v): v is string => !!v)) {
-      try { await git(root, ["merge-base", "--is-ancestor", oid, head]); }
-      catch { compatible = false; break; }
-    }
-    if (!compatible) continue;
-    if (preview) return name;
-    await guard();
-    if (await current() !== checkedOut || (await git(root, ["rev-parse", "HEAD"])).trim() !== head) throw new Error("Source branch moved while selecting interim branch");
-    if (local.has(name)) {
-      // Compare-and-swap a proven fast-forward of a branch not checked out anywhere.
-      // Its new tree equals our current HEAD, so ordinary switch preserves dirty files.
-      await git(root, ["update-ref", "-m", "overcommitted: fast-forward interim branch", `refs/heads/${name}`, head, local.get(name)!]);
-      await git(root, ["switch", "--no-guess", name]);
-    } else {
-      await git(root, ["switch", "--no-track", "--create", name, head]);
-    }
-    return name;
+    if (compatible) return { name, old, saved, remoteOid };
   }
   throw new Error("Cannot find an available interim branch among the first 1000 ordinals");
 }

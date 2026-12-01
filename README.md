@@ -22,7 +22,7 @@
 | --- | --- |
 | ⏰ Scheduled Git housekeeping | Checks every 60 minutes by default, from 1 minute to 7 days |
 | 👀 Activity-aware | Busy agents, scripts, terminals and processes put a repo off until later |
-| 🔀 Branch routing | Protect branches like `main` and push their work to `overcommitted/main` instead |
+| 🔀 Branch routing | Back up work on `main` to `overcommitted/main` without changing the agent’s branch, files or staging |
 | 🗂️ Nested repos | Optionally sweeps Git repos inside project folders you name, by folder pattern |
 | 🚫 Per-repository rules | Never check a repository, or only certain branches of it, and never push to chosen branches. One short rule syntax shared by three settings |
 | 🔧 Automatic fixes | Merges a remote that moved ahead, clears crashed locks, finishes waiting pushes, saves detached work, and routes around remote branch protection. Only when nothing can be lost |

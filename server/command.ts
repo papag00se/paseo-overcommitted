@@ -2,10 +2,10 @@ import { execFile } from "node:child_process";
 import { networkGate } from "./rate-limit";
 
 // No shell expansion, interactive prompts, or automatic network retries.
-export async function command(file: string, args: string[], cwd?: string, signal?: AbortSignal): Promise<string> {
+export async function command(file: string, args: string[], cwd?: string, signal?: AbortSignal, gitEnv?: NodeJS.ProcessEnv): Promise<string> {
   const network = file === "git" && args.some(a => ["push", "fetch", "ls-remote"].includes(a));
   if (network) await networkGate.check();
-  const env: NodeJS.ProcessEnv = { ...process.env, GIT_TERMINAL_PROMPT: "0", GCM_INTERACTIVE: "never", LC_ALL: "C",
+  const env: NodeJS.ProcessEnv = { ...process.env, ...gitEnv, GIT_TERMINAL_PROMPT: "0", GCM_INTERACTIVE: "never", LC_ALL: "C",
     ...(network ? { GIT_TRACE_CURL: "1", GIT_TRACE_CURL_NO_DATA: "1", GIT_TRACE_REDACT: "1" } : {}) };
   delete env.PASEO_HOST;
   delete env.PASEO_AGENT_ID;
@@ -22,4 +22,4 @@ export async function command(file: string, args: string[], cwd?: string, signal
     });
   });
 }
-export const git = (cwd: string, args: string[], signal?: AbortSignal) => command("git", args, cwd, signal);
+export const git = (cwd: string, args: string[], signal?: AbortSignal, env?: NodeJS.ProcessEnv) => command("git", args, cwd, signal, env);

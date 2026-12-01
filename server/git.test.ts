@@ -60,8 +60,24 @@ test("protected master is unchanged; new interim branch keeps staged and unstage
   const { root, remote, initial } = await fixture(t);
   await writeFile(join(root, "base.txt"), "staged\n"); await git(root, ["add", "."]);
   await writeFile(join(root, "base.txt"), "final unstaged\n");
-  await checkpoint(root, ["Update behavior"], guard, false, protectedSettings);
-  assert.equal((await git(root, ["branch", "--show-current"])).trim(), "overcommitted/master");
+  const hook = join(root, ".git", "hooks", "pre-commit");
+  await writeFile(hook, "#!/bin/sh\necho blocked >&2\nexit 1\n"); await chmod(hook, 0o755);
+  await assert.rejects(checkpoint(root, [], guard, false, protectedSettings), /blocked/);
+  assert.equal(await git(root, ["branch", "--show-current"]), "master\n");
+  assert.equal(await git(root, ["show", ":base.txt"]), "staged\n");
+  await rm(hook);
+  const allow = await rejectPushes(remote, "exit 1");
+  await assert.rejects(checkpoint(root, [], guard, false, protectedSettings));
+  const retained = await git(root, ["rev-parse", "overcommitted/master"]);
+  assert.equal(await git(root, ["branch", "--show-current"]), "master\n");
+  await allow();
+  await checkpoint(root, ["Update behavior"], guard, false, { ...protectedSettings, pushSwitchedBranch: false });
+  await checkpoint(root, [], guard, false, protectedSettings);
+  assert.equal(await git(remote, ["rev-parse", "overcommitted/master"]), retained);
+  assert.equal(await git(remote, ["branch", "--list", "overcommitted/master-*"]), "");
+  assert.equal(await git(root, ["branch", "--show-current"]), "master\n");
+  assert.equal(await git(root, ["show", ":base.txt"]), "staged\n");
+  assert.equal(await readFile(join(root, "base.txt"), "utf8"), "final unstaged\n");
   assert.equal((await git(root, ["rev-parse", "master"])).trim(), initial);
   assert.equal((await git(remote, ["rev-parse", "master"])).trim(), initial);
   assert.equal(await git(remote, ["show", "overcommitted/master:base.txt"]), "final unstaged\n");
@@ -72,10 +88,14 @@ test("compatible existing local and remote interim branch fast-forwards without 
   await git(root, ["branch", "overcommitted/master"]); await git(root, ["push", "origin", "overcommitted/master"]);
   await writeFile(join(root, "source.txt"), "source advanced\n"); await git(root, ["add", "."]); await git(root, ["commit", "-m", "source advanced"]);
   await writeFile(join(root, "base.txt"), "dirty\n");
+  // Work that arrives after the snapshot must not be reverted by cleanup.
+  const hook = join(root, ".git", "hooks", "pre-push");
+  await writeFile(hook, "#!/bin/sh\nprintf 'newer edit\\n' > base.txt\n"); await chmod(hook, 0o755);
   await checkpoint(root, [], guard, false, protectedSettings);
-  assert.equal((await git(root, ["branch", "--show-current"])).trim(), "overcommitted/master");
+  assert.equal((await git(root, ["branch", "--show-current"])).trim(), "master");
   assert.equal(await git(remote, ["show", "overcommitted/master:source.txt"]), "source advanced\n");
-  assert.equal(await readFile(join(root, "base.txt"), "utf8"), "dirty\n");
+  assert.equal(await git(remote, ["show", "overcommitted/master:base.txt"]), "dirty\n");
+  assert.equal(await readFile(join(root, "base.txt"), "utf8"), "newer edit\n");
 });
 
 test("diverged interim branch gets ordinal; diverged remote-only ordinal is not overwritten", async t => {
@@ -86,19 +106,32 @@ test("diverged interim branch gets ordinal; diverged remote-only ordinal is not 
   await git(root, ["push", "origin", "HEAD:refs/heads/overcommitted/master-2"]);
   await git(root, ["switch", "master"]); await writeFile(join(root, "dirty.txt"), "safe\n");
   await checkpoint(root, [], guard, false, protectedSettings);
-  assert.equal((await git(root, ["branch", "--show-current"])).trim(), "overcommitted/master-3");
+  assert.equal((await git(root, ["branch", "--show-current"])).trim(), "master");
+  assert.equal(await git(remote, ["show", "overcommitted/master-3:dirty.txt"]), "safe\n");
   assert.equal((await git(root, ["rev-parse", "overcommitted/master"])).trim(), other);
   assert.equal((await git(remote, ["rev-parse", "overcommitted/master-2"])).trim(), other);
   assert.equal((await git(remote, ["rev-parse", "master"])).trim(), initial);
 });
 
-test("remote-only compatible interim can be reused", async t => {
-  const { root, remote } = await fixture(t);
+test("a compatible remote-only interim is reused; a racing remote update is never merged into the source", async t => {
+  const { base, root, remote, initial } = await fixture(t);
   await git(root, ["push", "origin", "HEAD:refs/heads/overcommitted/master"]);
   await writeFile(join(root, "new.txt"), "new");
   await checkpoint(root, [], guard, false, protectedSettings);
-  assert.equal((await git(root, ["branch", "--show-current"])).trim(), "overcommitted/master");
+  assert.equal((await git(root, ["branch", "--show-current"])).trim(), "master");
   assert.equal(await git(remote, ["show", "overcommitted/master:new.txt"]), "new");
+
+  await writeFile(join(root, "new.txt"), "next edit");
+  const theirs = await advanceRemote(base, remote, "remote.txt", "new remote work");
+  const hook = join(root, ".git", "hooks", "pre-push");
+  await writeFile(hook, `#!/bin/sh\ngit --git-dir="$2" update-ref refs/heads/overcommitted/master-2 ${theirs} ''\n`); await chmod(hook, 0o755);
+  await assert.rejects(checkpoint(root, [], guard, false, protectedSettings));
+  assert.equal(await git(root, ["show", "overcommitted/master-2:new.txt"]), "next edit");
+  assert.equal((await git(remote, ["rev-parse", "overcommitted/master-2"])).trim(), theirs);
+  assert.equal(await git(root, ["branch", "--show-current"]), "master\n");
+  assert.equal((await git(root, ["rev-parse", "HEAD"])).trim(), initial);
+  assert.equal(await git(root, ["status", "--porcelain"]), "?? new.txt\n");
+  await assert.rejects(readFile(join(root, "remote.txt")));
 });
 
 test("interim branch occupied by another worktree gets ordinal", async t => {
@@ -106,7 +139,8 @@ test("interim branch occupied by another worktree gets ordinal", async t => {
   await git(root, ["worktree", "add", "-b", "overcommitted/master", join(base, "other")]);
   await writeFile(join(root, "new.txt"), "new");
   await checkpoint(root, [], guard, false, protectedSettings);
-  assert.equal((await git(root, ["branch", "--show-current"])).trim(), "overcommitted/master-2");
+  assert.equal((await git(root, ["branch", "--show-current"])).trim(), "master");
+  assert.equal(await git(root, ["show", "origin/overcommitted/master-2:new.txt"]), "new");
 });
 
 test("interim disabled protects both local branch names and mapped upstream names", async t => {
@@ -305,6 +339,10 @@ test("activity guard failure prevents staging", async t => {
   await assert.rejects(checkpoint(root, [], async () => { throw new Error("agent woke"); }, false, defaults), /agent woke/);
   assert.equal((await git(root, ["rev-parse", "HEAD"])).trim(), initial);
   assert.equal(await git(root, ["diff", "--cached", "--name-only"]), "");
+  await assert.rejects(checkpoint(root, [], async () => { await git(root, ["switch", "-c", "agent"]); }, false, protectedSettings), /Branch changed/);
+  assert.equal(await git(root, ["branch", "--show-current"]), "agent\n");
+  assert.equal(await git(root, ["status", "--porcelain"]), "?? new.txt\n");
+  assert.equal(await git(root, ["branch", "--list", "overcommitted/*"]), "");
 });
 
 test("detached HEAD, missing remote and interrupted git operation never commit", async t => {
@@ -435,8 +473,9 @@ test("a branch the remote refuses as protected is pushed to the interim branch i
   await writeFile(join(root, "new.txt"), "work\n");
   await assert.rejects(checkpoint(root, [], guard, false, { ...defaults, useInterimBranch: false }), /GH006/);
   const result = await checkpoint(root, [], guard, false, defaults);
-  assert.equal(result.outcome, "pushed"); assert.match(result.message, /protected on the remote.*overcommitted\/master/);
-  assert.equal((await git(root, ["branch", "--show-current"])).trim(), "overcommitted/master");
+  assert.equal(result.outcome, "pushed"); assert.match(result.message, /overcommitted\/master.*protected on the remote/);
+  assert.equal((await git(root, ["branch", "--show-current"])).trim(), "master");
+  assert.equal(await git(root, ["rev-parse", "HEAD"]), await git(remote, ["rev-parse", "overcommitted/master"]));
   assert.equal(await git(remote, ["show", "overcommitted/master:new.txt"]), "work\n");
   assert.equal((await git(remote, ["rev-parse", "master"])).trim(), initial);
 });
@@ -457,7 +496,8 @@ test("work on a detached HEAD is saved to a new interim branch; a clean detached
   await writeFile(join(root, "new.txt"), "detached work\n");
   assert.equal((await checkpoint(root, [], guard, false, defaults)).outcome, "pushed");
   const name = `overcommitted/detached-${initial.slice(0, 7)}`;
-  assert.equal((await git(root, ["branch", "--show-current"])).trim(), name);
+  assert.equal((await git(root, ["branch", "--show-current"])).trim(), "");
+  assert.equal((await git(root, ["rev-parse", "HEAD"])).trim(), initial);
   assert.equal(await git(remote, ["show", `${name}:new.txt`]), "detached work\n");
   assert.equal((await git(remote, ["rev-parse", "master"])).trim(), initial);
 });

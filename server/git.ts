@@ -1,14 +1,15 @@
-import { access, lstat, mkdtemp, readFile, rename, rm, unlink, writeFile } from "node:fs/promises";
-import { tmpdir } from "node:os";
+import { access, lstat, readFile, rename, rm, unlink, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { git } from "./command";
-import { selectInterim } from "./branches";
+import { occupiedBranches, selectInterim } from "./branches";
+import { commitStaged, withSnapshot, type RunGit } from "./snapshot";
+export { commitMessage } from "./snapshot";
 import { Excluded, excludedChecker, protectedChecker } from "./rules";
 import type { Preferences } from "../shared/contracts";
 import { Resolvable } from "./agent";
 import { acquireLock } from "./lock";
 
-interface Pending { branch: string; remote: string; ref: string }
+interface Pending { branch: string; remote: string; ref: string; snapshot?: { commit: string; sourceBranch: string } }
 async function exists(path: string) { try { await access(path); return true; } catch (e) { if ((e as NodeJS.ErrnoException).code === "ENOENT") return false; throw e; } }
 async function config(root: string, key: string) {
   // --get exits 1 for absent keys; --get-regexp isn't necessary for exact names.
@@ -24,11 +25,6 @@ export async function pushTarget(root: string, branch: string): Promise<Pending>
   if (!ref.startsWith("refs/heads/")) throw new Error("Upstream is not a remote branch");
   return { branch, remote, ref };
 }
-export function commitMessage(names: string[], summary: string, titles: string[]): string {
-  const clean = (s: string) => s.replace(/[\r\n\x00-\x1f]/g, " ").trim();
-  const subject = titles.length ? clean(titles.join("; ")).slice(0, 90) : `save unattended changes in ${names.length} files`;
-  return `chore(overcommitted): ${subject}\n\nAutomatic checkpoint after idle checks.\n\n${summary.trim()}\n\nChanged paths:\n${names.slice(0, 100).map(n => `- ${JSON.stringify(n)}`).join("\n")}${names.length > 100 ? `\n... and ${names.length - 100} more` : ""}\n`;
-}
 const isAncestor = (root: string, a: string, b: string) => git(root, ["merge-base", "--is-ancestor", a, b]).then(() => true, () => false);
 const head = async (root: string) => (await git(root, ["rev-parse", "HEAD"])).trim();
 // True when something on disk occupies `path` or a parent folder of it is a file.
@@ -43,8 +39,11 @@ async function blocksPath(root: string, path: string) {
 }
 // The destination's current tip, or null when the remote cannot be reached.
 async function fetchTip(root: string, target: Pending, signal?: AbortSignal): Promise<string | null> {
-  if (!await git(root, ["fetch", "--no-tags", "--", target.remote, target.ref], signal).then(() => true, () => false)) return null;
-  return (await git(root, ["rev-parse", "--verify", "FETCH_HEAD^{commit}"])).trim();
+  // FETCH_HEAD is shared with unrelated fetches. Pin the advertised object.
+  const row = (await git(root, ["ls-remote", "--refs", "--", target.remote, target.ref], signal).catch(() => "")).trim();
+  const [oid, ref] = row.split("\t");
+  if (ref !== target.ref || !/^[0-9a-f]{40,64}$/.test(oid)) return null;
+  return git(root, ["fetch", "--no-tags", "--no-write-fetch-head", "--", target.remote, oid], signal).then(() => oid, () => null);
 }
 const where = (target: Pending) => `${target.remote}/${target.ref.slice("refs/heads/".length)}`;
 // After a rejected push: fetch the destination and, only when Git proves the
@@ -68,7 +67,8 @@ async function integrateRemote(root: string, target: Pending, commit: string, ch
   if (clobbered.length) throw new Error(`Work not pushed: merging ${where(target)} would replace ignored local files (${clobbered.slice(0, 5).join(", ")}). Local commits were left as they are; merge manually.`);
   await check();
   if (await head(root) !== commit) throw new Error("HEAD moved before merge");
-  await git(root, ["merge", "--no-edit", "--no-stat", "-m", `chore(overcommitted): merge ${where(target)} before push`, theirs], signal).catch(async error => {
+  if (await git(root, ["status", "--porcelain"])) throw new Error("Work not pushed: new changes appeared before the merge; leaving them untouched");
+  await git(root, ["merge", "--no-autostash", "--no-overwrite-ignore", "--no-edit", "--no-stat", "-m", `chore(overcommitted): merge ${where(target)} before push`, theirs], signal).catch(async error => {
     if (await exists(join((await git(root, ["rev-parse", "--absolute-git-dir"])).trim(), "MERGE_HEAD"))) await git(root, ["merge", "--abort"]);
     throw new Error(`Work not pushed: merging ${where(target)} failed and was undone: ${(error as Error).message}`);
   });
@@ -103,7 +103,7 @@ async function finishWaitingPush(root: string, pending: Pending, settings: Prefe
   await refuseExcluded(root, settings, `waiting push target ${where(pending)}`, destinationNames(pending));
   const rule = await protectedRule(root, settings, pending);
   if (rule) throw new Error(`A waiting push of ${pending.branch} now targets a protected branch (rule ${rule}); push it manually`);
-  const tip = (await git(root, ["rev-parse", "--verify", `refs/heads/${pending.branch}^{commit}`]).catch(() => {
+  const tip = pending.snapshot?.commit ?? (await git(root, ["rev-parse", "--verify", `refs/heads/${pending.branch}^{commit}`]).catch(() => {
     throw new Error(`A push was waiting for ${pending.branch}, which no longer exists. Check that its work is safe, then delete overcommitted-pending.json in the Git folder.`);
   })).trim();
   await pushCommit(root, pending, tip, signal).catch(async error => {
@@ -129,7 +129,7 @@ export async function checkpoint(root: string, titles: string[], guard: () => Pr
       if (await exists(join(dir, marker))) throw new Error(`Git operation in progress (${marker})`);
     }
     if ((await git(root, ["ls-files", "-u"])).trim()) throw new Error("Unmerged paths");
-    let branch = await currentBranch(root);
+    const branch = await currentBranch(root);
     if (branch) await refuseExcluded(root, settings, `branch ${branch}`, [branch]);
     const initialHead = (await git(root, ["rev-parse", "--verify", "HEAD" ]).catch(() => "")).trim();
     const porcelain = await git(root, ["status", "--porcelain=v2", "-z", "--untracked-files=all"]);
@@ -137,25 +137,66 @@ export async function checkpoint(root: string, titles: string[], guard: () => Pr
     const dirty = porcelain.length > 0;
     let pending: Pending | null = await exists(pendingPath) ? JSON.parse(await readFile(pendingPath, "utf8")) : null;
     let resumed = "";
-    if (pending && pending.branch !== branch) {
-      if (!settings.pushSwitchedBranch) throw new Error("A pending push belongs to a different branch; switch back to it, or enable “Finish a waiting push after a branch switch”");
-      if (!preview) { await finishWaitingPush(root, pending, settings, signal); await unlink(pendingPath); }
+    if (pending && (pending.snapshot || pending.branch !== branch)) {
+      if ((pending.snapshot?.sourceBranch ?? pending.branch) !== branch && !settings.pushSwitchedBranch) throw new Error("A pending push belongs to a different branch; switch back to it, or enable “Finish a waiting push after a branch switch”");
+      if (!preview) { await guard(); await finishWaitingPush(root, pending, settings, signal); await unlink(pendingPath); }
       resumed = `Finished the waiting push of ${pending.branch}. `;
       pending = null;
     }
-    const route = async (label: string, remote: string): Promise<Pending> => {
-      const name = await selectInterim(root, label, remote, settings, guard, preview);
-      if (!preview) {
-        await git(root, ["config", "--local", `branch.${name}.remote`, remote]);
-        await git(root, ["config", "--local", `branch.${name}.merge`, `refs/heads/${name}`]);
-      }
-      return { branch: name, remote, ref: `refs/heads/${name}` };
+    const check = async (expected?: string) => {
+      if (signal?.aborted) throw new Error("Check cancelled");
+      await guard();
+      if (await currentBranch(root) !== branch) throw new Error("Branch changed during check");
+      if (expected !== undefined && (await git(root, ["rev-parse", "--verify", "HEAD"]).catch(() => "")).trim() !== expected) throw new Error("HEAD changed during check");
     };
-    let target: Pending, protection: string | undefined;
+    const route = async (label: string, remote: string, parent: string, stage: boolean, because = ""): Promise<GitResult> => {
+      if (!parent) throw new Error("Cannot route an unborn branch; create its first commit manually");
+      const save = async (run?: RunGit): Promise<GitResult> => {
+        let tree: string | undefined;
+        const stageTree = run ? async () => {
+          if (tree === undefined) {
+            await check(parent);
+            await run(["add", "--all", "--", "."]);
+            tree = (await run(["write-tree"])).trim();
+          }
+          return tree;
+        } : undefined;
+        const { name, old, saved, remoteOid } = await selectInterim(root, label, parent, remote, settings, preview, stageTree);
+        const target: Pending = { branch: name, remote, ref: `refs/heads/${name}` };
+        if (preview) return { outcome: "eligible", message: `${resumed}Would save ${label} → ${where(target)}${because}` };
+        let commit = saved ?? parent;
+        if (run && stageTree && !saved) {
+          const staged = await stageTree();
+          if (staged !== (await git(root, ["rev-parse", `${parent}^{tree}`])).trim()) {
+            // The real index is untouched; don't ask an agent to commit it on the source.
+            await commitStaged(run, titles, () => check(parent));
+            commit = (await run(["rev-parse", "HEAD"])).trim();
+          }
+        }
+        await check(parent);
+        if ((await occupiedBranches(root)).has(name)) throw new Error(`Interim branch ${name} is now checked out`);
+        await git(root, ["update-ref", "--no-deref", "-m", "overcommitted: retain checkpoint", target.ref, commit, old ?? ""]);
+        if (!old && !await config(root, `branch.${name}.remote`) && !await config(root, `branch.${name}.merge`)) {
+          await git(root, ["config", "--local", `branch.${name}.remote`, remote]);
+          await git(root, ["config", "--local", `branch.${name}.merge`, target.ref]);
+        }
+        if (remoteOid === commit) {
+          await rm(pendingPath, { force: true });
+          return { outcome: resumed || pending ? "pushed" : "clean", message: `${resumed}${where(target)} already contains the checkpoint${because}` };
+        }
+        await journal({ ...target, snapshot: { commit, sourceBranch: branch } });
+        await check(parent);
+        await pushCommit(root, target, commit, signal);
+        await unlink(pendingPath);
+        return { outcome: "pushed", message: `${resumed}Pushed ${label} to ${where(target)}${because}` };
+      };
+      return stage && !preview ? withSnapshot(root, dir, common, parent, signal, save) : save();
+    };
+    let target: Pending;
     if (!branch) {
       if (!settings.useInterimBranch || !initialHead) throw new Error("Detached HEAD: there is no branch to push. Check out a branch, or enable “Create and push to an interim branch”.");
       if (!dirty && (await git(root, ["for-each-ref", "--count=1", "--contains", "HEAD", "refs/remotes"])).trim()) return { outcome: "clean", message: `${resumed}Detached HEAD has no changes and is already on a remote branch` };
-      target = await route(`detached-${initialHead.slice(0, 7)}`, (await pushTarget(root, "")).remote);
+      return await route(`detached-${initialHead.slice(0, 7)}`, (await pushTarget(root, "")).remote, initialHead, dirty);
     } else {
       target = await pushTarget(root, branch);
       if (pending && JSON.stringify(pending) !== JSON.stringify(target)) throw new Error("A pending push belongs to a different remote or destination; restore it before retrying");
@@ -165,43 +206,28 @@ export async function checkpoint(root: string, titles: string[], guard: () => Pr
       await refuseExcluded(root, settings, `push target ${where(target)}`, destinationNames(target));
       const rule = await protectedRule(root, settings, target);
       if (rule) {
-        protection = `${branch} is protected by rule ${rule}`;
         if (!settings.useInterimBranch) throw new Error(`Work not pushed: ${branch} / ${target.ref} is protected (rule ${rule}) and interim branches are disabled. Enable “Create and push to an interim branch” in Overcommitted settings, or push this work manually.`);
-        target = await route(branch, target.remote);
+        return await route(branch, target.remote, initialHead, dirty, ` (${branch} is protected by rule ${rule})`);
       }
     }
-    branch = target.branch;
-    const because = protection ? ` (${protection})` : "";
-    if (preview) return { outcome: "eligible", message: `${resumed}${dirty ? "Would stage and commit all non-ignored changes, then push" : pending ? "Would retry pending push" : "Would push existing commits"} ${branch} → ${where(target)}${because}` };
-    const check = async () => {
-      if (signal?.aborted) throw new Error("Check cancelled");
-      await guard();
-      if (await currentBranch(root) !== branch) throw new Error("Branch changed during check");
-    };
-    await check();
-    if ((await git(root, ["rev-parse", "--verify", "HEAD"]).catch(() => "")).trim() !== initialHead) throw new Error("HEAD changed during check");
+    if (preview) return { outcome: "eligible", message: `${resumed}${dirty ? "Would stage and commit all non-ignored changes, then push" : pending ? "Would retry pending push" : "Would push existing commits"} ${branch} → ${where(target)}` };
+    await check(initialHead);
     // Journal the obligation even for a clean-but-unpushed branch or a failed
     // add/commit. Never remove it until the push succeeds.
     await journal(target);
     if (dirty) {
       await git(root, ["add", "--all", "--", "."], signal);
-      const names = (await git(root, ["diff", "--cached", "--name-only", "-z"])).split("\0").filter(Boolean);
-      if (!names.length) throw new Error("Changes cannot be staged (possibly a dirty submodule); leaving them untouched");
-      const summary = await git(root, ["diff", "--cached", "--stat"]);
       const stagedTree = (await git(root, ["write-tree"])).trim();
-      await check();
-      if ((await git(root, ["write-tree"])).trim() !== stagedTree || (await git(root, ["rev-parse", "--verify", "HEAD"]).catch(() => "")).trim() !== initialHead) throw new Error("Index or HEAD changed before commit");
-      // A large diffstat can exceed Linux's per-argument limit (E2BIG).
-      // Keep the full message out of argv without changing hooks or signing.
-      const messageDir = await mkdtemp(join(tmpdir(), "overcommitted-message-"));
-      try {
-        const messagePath = join(messageDir, "message");
-        await writeFile(messagePath, commitMessage(names, summary, titles), { mode: 0o600 });
-        await git(root, ["commit", "--file", messagePath], signal).catch(error => {
+      await commitStaged(async args => {
+        try { return await git(root, args, signal); } catch (error) {
           const message = (error as Error).message;
-          throw NOT_A_CHECK.test(message) ? error : new Resolvable(message, "precheck", stagedTree, message);
-        });
-      } finally { await rm(messageDir, { recursive: true, force: true }); }
+          if (args[0] === "commit" && !NOT_A_CHECK.test(message)) throw new Resolvable(message, "precheck", stagedTree, message);
+          throw error;
+        }
+      }, titles, async () => {
+        await check(initialHead);
+        if ((await git(root, ["write-tree"])).trim() !== stagedTree) throw new Error("Index changed before commit");
+      });
     }
     let commit = await head(root);
     await check();
@@ -213,12 +239,7 @@ export async function checkpoint(root: string, titles: string[], guard: () => Pr
       const message = (rejected as Error).message;
       if (settings.useInterimBranch && refusedAsProtected(message)) {
         const refused = where(target);
-        target = await route(branch, target.remote);
-        branch = target.branch;
-        await journal(target);
-        await pushCommit(root, target, commit, signal);
-        await unlink(pendingPath);
-        return { outcome: "pushed", message: `${resumed}${refused} is protected on the remote; pushed to ${where(target)} instead` };
+        return await route(branch, target.remote, commit, false, ` (${refused} is protected on the remote)`);
       }
       const integrated = settings.mergeRemoteAhead ? await integrateRemote(root, target, commit, check, signal) : null;
       if (!integrated) throw rejected;
@@ -227,9 +248,10 @@ export async function checkpoint(root: string, titles: string[], guard: () => Pr
         return { outcome: "clean", message: `${resumed}${where(target)} already contains ${branch}` };
       }
       commit = integrated;
+      await check(commit);
       await pushCommit(root, target, commit, signal);
     }
     await unlink(pendingPath);
-    return { outcome: "pushed", message: `${resumed}Pushed ${branch} to ${where(target)}${because}` };
+    return { outcome: "pushed", message: `${resumed}Pushed ${branch} to ${where(target)}` };
   } finally { await lock.close(); await unlink(lockPath); }
 }
